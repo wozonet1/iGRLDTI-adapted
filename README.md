@@ -25,6 +25,15 @@ not as the original authors' official release.
 
 ## Data Format
 
+Dataset files are not included in this adapted repository. The reported adapted
+checks use NASNet-style benchmark directories, for example:
+
+```text
+/path/to/NASNet-DTI/data/DrugBank
+/path/to/NASNet-DTI/data/biosnap
+/path/to/NASNet-DTI/data/bindingdb
+```
+
 Each dataset directory should contain:
 
 ```text
@@ -66,7 +75,7 @@ Run from the repository root:
 
 ```bash
 python src/main.py \
-  --dataset-dir /path/to/NASNet-style/data/DrugBank \
+  --dataset-dir /path/to/NASNet-DTI/data/DrugBank \
   --split cv3 \
   --graph-scope train \
   --folds 2 \
