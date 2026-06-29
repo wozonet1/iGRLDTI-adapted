@@ -167,16 +167,28 @@ def parse_args():
         help="Classifier backend. gbdt preserves the original sklearn GBDT; hist-gbdt is faster for large smoke/adapted runs.",
     )
     parser.add_argument(
+        "--gbdt-preset",
+        choices=["paper", "fast"],
+        default="paper",
+        help=(
+            "GBDT parameter preset. paper uses the original iGRLDTI setting "
+            "(estimators/max_iter=499, depth=7); fast uses 100 and depth 3."
+        ),
+    )
+    parser.add_argument(
         "--gbdt-estimators",
         type=int,
-        default=499,
-        help="Number of GBDT estimators, or max_iter for hist-gbdt. Lower this only for smoke tests.",
+        default=None,
+        help=(
+            "Override number of GBDT estimators, or max_iter for hist-gbdt. "
+            "Defaults come from --gbdt-preset."
+        ),
     )
     parser.add_argument(
         "--gbdt-depth",
         type=int,
-        default=7,
-        help="GBDT max depth. Lower this only for smoke tests.",
+        default=None,
+        help="Override GBDT max depth. Defaults come from --gbdt-preset.",
     )
     parser.add_argument(
         "--max-pairs",
@@ -206,6 +218,16 @@ def parse_args():
         parser.error("--folds must be at least 2.")
     if args.k1 < 1:
         parser.error("--k1 must be at least 1.")
+    if args.gbdt_preset == "paper":
+        preset_estimators = 499
+        preset_depth = 7
+    else:
+        preset_estimators = 100
+        preset_depth = 3
+    if args.gbdt_estimators is None:
+        args.gbdt_estimators = preset_estimators
+    if args.gbdt_depth is None:
+        args.gbdt_depth = preset_depth
     if args.gbdt_estimators < 1:
         parser.error("--gbdt-estimators must be at least 1.")
     if args.gbdt_depth < 1:
@@ -540,6 +562,10 @@ def main():
     print("Split protocol:", cli_args.split)
     print("Graph scope:", cli_args.graph_scope)
     print("Classifier backend:", cli_args.classifier)
+    print(
+        "GBDT preset: %s (estimators/max_iter=%d, depth=%d)"
+        % (cli_args.gbdt_preset, cli_args.gbdt_estimators, cli_args.gbdt_depth)
+    )
 
     all_node, raw_features, labels, positives, negatives, drug_count = (
         load_exported_dataset(cli_args.dataset_dir, timings)
