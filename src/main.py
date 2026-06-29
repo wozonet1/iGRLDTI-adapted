@@ -6,7 +6,8 @@ from time import perf_counter
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import GradientBoostingClassifier
+from sklearn.experimental import enable_hist_gradient_boosting  # noqa: F401
+from sklearn.ensemble import GradientBoostingClassifier, HistGradientBoostingClassifier
 from sklearn.metrics import (
     accuracy_score,
     auc,
@@ -160,10 +161,16 @@ def parse_args():
         help="Feature smoothing depth. Default keeps the iGRLDTI setting.",
     )
     parser.add_argument(
+        "--classifier",
+        choices=["gbdt", "hist-gbdt"],
+        default="gbdt",
+        help="Classifier backend. gbdt preserves the original sklearn GBDT; hist-gbdt is faster for large smoke/adapted runs.",
+    )
+    parser.add_argument(
         "--gbdt-estimators",
         type=int,
         default=499,
-        help="Number of GBDT estimators. Lower this only for smoke tests.",
+        help="Number of GBDT estimators, or max_iter for hist-gbdt. Lower this only for smoke tests.",
     )
     parser.add_argument(
         "--gbdt-depth",
@@ -345,24 +352,47 @@ def build_pair_features(embedding, pairs):
     )
 
 
+def build_classifier(classifier, seed, gbdt_estimators, gbdt_depth):
+    if classifier == "gbdt":
+        return GradientBoostingClassifier(
+            n_estimators=gbdt_estimators,
+            max_depth=gbdt_depth,
+            subsample=0.85,
+            random_state=seed,
+        )
+    if classifier == "hist-gbdt":
+        return HistGradientBoostingClassifier(
+            max_iter=gbdt_estimators,
+            max_depth=gbdt_depth,
+            learning_rate=0.1,
+            early_stopping=False,
+            random_state=seed,
+        )
+    raise ValueError("Unsupported classifier: %s" % classifier)
+
+
 def evaluate_fold(
-    fold, x_train, y_train, x_test, y_test, seed, gbdt_estimators, gbdt_depth, timings
+    fold,
+    x_train,
+    y_train,
+    x_test,
+    y_test,
+    seed,
+    classifier,
+    gbdt_estimators,
+    gbdt_depth,
+    timings,
 ):
     print(
-        "Fold %d: fitting GBDT on train=%d, test=%d, estimators=%d, depth=%d"
-        % (fold, len(x_train), len(x_test), gbdt_estimators, gbdt_depth),
+        "Fold %d: fitting %s on train=%d, test=%d, estimators/max_iter=%d, depth=%d"
+        % (fold, classifier, len(x_train), len(x_test), gbdt_estimators, gbdt_depth),
         flush=True,
     )
-    model = GradientBoostingClassifier(
-        n_estimators=gbdt_estimators,
-        max_depth=gbdt_depth,
-        subsample=0.85,
-        random_state=seed,
-    )
-    with timed_step("fold %d GBDT fit" % fold, timings):
+    model = build_classifier(classifier, seed, gbdt_estimators, gbdt_depth)
+    with timed_step("fold %d %s fit" % (fold, classifier), timings):
         model.fit(np.array(x_train), np.array(y_train))
-    print("Fold %d: GBDT fit complete." % fold, flush=True)
-    with timed_step("fold %d GBDT predict" % fold, timings):
+    print("Fold %d: %s fit complete." % (fold, classifier), flush=True)
+    with timed_step("fold %d %s predict" % (fold, classifier), timings):
         y_pred = model.predict(np.array(x_test))
         y_score = model.predict_proba(np.array(x_test))[:, 1]
 
@@ -509,6 +539,7 @@ def main():
     print("Dataset path:", cli_args.dataset_dir)
     print("Split protocol:", cli_args.split)
     print("Graph scope:", cli_args.graph_scope)
+    print("Classifier backend:", cli_args.classifier)
 
     all_node, raw_features, labels, positives, negatives, drug_count = (
         load_exported_dataset(cli_args.dataset_dir, timings)
@@ -591,6 +622,7 @@ def main():
             x_test,
             test_pairs[2],
             cli_args.seed,
+            cli_args.classifier,
             cli_args.gbdt_estimators,
             cli_args.gbdt_depth,
             timings,
@@ -607,7 +639,8 @@ def main():
 
     results_dir = cli_args.output_dir
     os.makedirs(results_dir, exist_ok=True)
-    result_prefix = "igrldti_%s_%s_%dfold" % (
+    result_prefix = "igrldti_%s_%s_%s_%dfold" % (
+        cli_args.classifier,
         cli_args.split,
         cli_args.graph_scope,
         cli_args.folds,
