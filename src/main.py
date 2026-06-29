@@ -15,7 +15,7 @@ from sklearn.metrics import (
     recall_score,
     roc_curve,
 )
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import KFold, StratifiedKFold
 
 pd.set_option("display.max_rows", 10)  # 调整pandas行的显示限制
 
@@ -104,9 +104,9 @@ def parse_args():
     )
     parser.add_argument(
         "--split",
-        choices=["official", "cv1"],
+        choices=["official", "cv1", "cv2"],
         default="official",
-        help="Evaluation split protocol. cv1 is random pair-level CV.",
+        help="Evaluation split protocol. cv1 is random pair-level CV; cv2 is cold-drug CV.",
     )
     parser.add_argument(
         "--graph-scope",
@@ -322,6 +322,49 @@ def serializable_fold_results(fold_results):
     return rows
 
 
+def make_pair_level_folds(pair_table, labels, folds, seed):
+    skf = StratifiedKFold(n_splits=folds, random_state=seed, shuffle=True)
+    for fold, (train_index, test_index) in enumerate(skf.split(pair_table, labels)):
+        yield fold, train_index, test_index
+
+
+def make_cold_drug_folds(pair_table, folds, seed):
+    drug_ids = np.array(sorted(pair_table[0].unique()))
+    if len(drug_ids) < folds:
+        raise ValueError(
+            "Cannot build %d cold-drug folds from only %d unique drugs."
+            % (folds, len(drug_ids))
+        )
+    kf = KFold(n_splits=folds, random_state=seed, shuffle=True)
+    all_index = np.arange(len(pair_table))
+    for fold, (_, test_drug_index) in enumerate(kf.split(drug_ids)):
+        test_drugs = set(drug_ids[test_drug_index])
+        test_mask = pair_table[0].isin(test_drugs).to_numpy()
+        test_index = all_index[test_mask]
+        train_index = all_index[~test_mask]
+        train_labels = set(pair_table.iloc[train_index][2].unique())
+        test_labels = set(pair_table.iloc[test_index][2].unique())
+        if train_labels != {0, 1} or test_labels != {0, 1}:
+            raise ValueError(
+                "CV2 fold %d is not binary in train/test labels: train=%s, test=%s"
+                % (fold, sorted(train_labels), sorted(test_labels))
+            )
+        train_drugs = set(pair_table.iloc[train_index][0].unique())
+        if train_drugs.intersection(test_drugs):
+            raise AssertionError("CV2 fold %d leaked test drugs into train." % fold)
+        yield fold, train_index, test_index
+
+
+def make_folds(pair_table, split, folds, seed):
+    labels = pair_table[2]
+    if split in {"official", "cv1"}:
+        yield from make_pair_level_folds(pair_table, labels, folds, seed)
+    elif split == "cv2":
+        yield from make_cold_drug_folds(pair_table, folds, seed)
+    else:
+        raise ValueError("Unsupported split protocol: %s" % split)
+
+
 def main():
     cli_args = parse_args()
     np.random.seed(cli_args.seed)
@@ -354,10 +397,6 @@ def main():
     pair_table = build_balanced_pairs(
         positives, negatives, cli_args.seed, cli_args.negative_seed
     )
-    y = pair_table[2]
-    skf = StratifiedKFold(
-        n_splits=cli_args.folds, random_state=cli_args.seed, shuffle=True
-    )
     model_args = ModelArgs()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     mean_fpr = np.linspace(0, 1, 1000)
@@ -371,7 +410,9 @@ def main():
         )
 
     print("%d fold CV" % cli_args.folds)
-    for fold, (train_index, test_index) in enumerate(skf.split(pair_table, y)):
+    for fold, train_index, test_index in make_folds(
+        pair_table, cli_args.split, cli_args.folds, cli_args.seed
+    ):
         train_pairs = pair_table.iloc[train_index].reset_index(drop=True)
         test_pairs = pair_table.iloc[test_index].reset_index(drop=True)
 
