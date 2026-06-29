@@ -45,6 +45,10 @@ Expected meanings:
 - `DrPrNum_DrPr.csv`: positive drug-target interaction pairs.
 - `AllNegative_DrPr.csv`: candidate negative drug-target pairs.
 
+The current reader has been checked on NASNet-style DrugBank, BioSNAP, and
+BindingDB directories. BindingDB uses `DrPrNum_Drpr.csv`; this filename variant
+is accepted.
+
 ## Environment
 
 The original iGRLDTI code was tested with Python 3.6-era dependencies. This
@@ -165,6 +169,10 @@ They are intended to verify the adapted protocol before larger runs.
 
 These preliminary results suggest that the original pair-level high-score
 protocol is substantially easier than strict cold-start evaluation.
+
+BioSNAP and BindingDB have passed dataset validation and small CV2/CV3 smoke
+tests with reduced `k1` and pair count settings. Full paper-preset benchmark
+runs should be reported separately.
 
 ## Reproduction Notes
 
