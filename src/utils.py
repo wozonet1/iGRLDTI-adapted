@@ -69,12 +69,11 @@ def accuracy(output, labels):
 
 def load_file_as_Adj_matrix(Alledge,features):
     import scipy.sparse as sp
-    relation_matrix = np.zeros((len(features),len(features)))
-    for i, j in np.array(Alledge):
-        lnc, mi = int(i), int(j)
-        relation_matrix[lnc, mi] = 1
-    Adj = sp.csr_matrix(relation_matrix, dtype=np.float32)
-    return Adj
+    edges = np.array(Alledge.iloc[:, :2] if hasattr(Alledge, "iloc") else Alledge)
+    rows = edges[:, 0].astype(np.int64)
+    cols = edges[:, 1].astype(np.int64)
+    data = np.ones(len(edges), dtype=np.float32)
+    return sp.csr_matrix((data, (rows, cols)), shape=(len(features), len(features)))
     
 def load_data(edgelist,node_features,node_labels):
     features = sp.csr_matrix(node_features, dtype=np.float32)

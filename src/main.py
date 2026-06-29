@@ -15,8 +15,68 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT_DIR / "data"
 
 
+def find_positive_edge_file(dataset_dir):
+    candidates = [
+        dataset_dir / "DrPrNum_DrPr.csv",
+        dataset_dir / "DrPrNum_Drpr.csv",
+    ]
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    expected = ", ".join(str(path.name) for path in candidates)
+    raise FileNotFoundError(f"Missing positive edge file in {dataset_dir}: {expected}")
+
+
+def read_node_features(path, node_count):
+    features = pd.read_csv(path, header=None)
+    has_node_id = (
+        features.shape[1] > 1
+        and len(features) == node_count
+        and features.iloc[:, 0].astype(int).tolist() == list(range(node_count))
+    )
+    if has_node_id:
+        features = features.iloc[:, 1:]
+    return features
+
+
+def infer_drug_count(edges):
+    if edges.empty:
+        raise ValueError("Positive edge file is empty; cannot infer drug/target split.")
+    return int(edges.iloc[:, 1].min())
+
+
+def make_node_labels(node_count, drug_count):
+    labels = pd.Series(np.zeros(node_count, dtype=np.int64))
+    labels.iloc[drug_count:] = 1
+    return labels
+
+
+def validate_dataset(dataset_dir, all_node, features, positives, negatives):
+    node_count = len(all_node)
+    if len(features) != node_count:
+        raise ValueError(
+            f"Feature row count ({len(features)}) does not match node count ({node_count})."
+        )
+    for name, pairs in [("positive", positives), ("negative", negatives)]:
+        if pairs.shape[1] < 2:
+            raise ValueError(f"{name} pair file must contain at least two columns.")
+        max_node_id = int(pairs.iloc[:, :2].max().max())
+        min_node_id = int(pairs.iloc[:, :2].min().min())
+        if min_node_id < 0 or max_node_id >= node_count:
+            raise ValueError(
+                f"{name} pair node ids out of range: min={min_node_id}, "
+                f"max={max_node_id}, node_count={node_count}."
+            )
+
+
 def parse_args():
-    parser = argparse.ArgumentParser(description="Run the official iGRLDTI protocol.")
+    parser = argparse.ArgumentParser(description="Run iGRLDTI on an exported dataset.")
+    parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=DATA_DIR,
+        help="Directory containing NASNet/iGRLDTI-style dataset CSV files.",
+    )
     parser.add_argument(
         "--seed", type=int, default=0, help="Random seed for CV and GBDT."
     )
@@ -30,12 +90,20 @@ def parse_args():
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=ROOT_DIR / "results",
+        default=None,
         help="Directory for reproduction metric CSV files.",
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="Validate dataset files and exit before running iGRLDTI.",
     )
     args = parser.parse_args()
     if args.folds < 2:
         parser.error("--folds must be at least 2.")
+    args.dataset_dir = args.dataset_dir.resolve()
+    if args.output_dir is None:
+        args.output_dir = ROOT_DIR / "results" / args.dataset_dir.name
     return args
 
 
@@ -43,21 +111,37 @@ cli_args = parse_args()
 np.random.seed(cli_args.seed)
 torch.manual_seed(cli_args.seed)
 print("Project path:", ROOT_DIR)
+print("Dataset path:", cli_args.dataset_dir)
 
-all_node_path = DATA_DIR / "Allnode_DrPr.csv"
-alledge_path = DATA_DIR / "DrPrNum_DrPr.csv"
-attr_path = DATA_DIR / "AllNodeAttribute_DrPr.csv"
+all_node_path = cli_args.dataset_dir / "Allnode_DrPr.csv"
+alledge_path = find_positive_edge_file(cli_args.dataset_dir)
+attr_path = cli_args.dataset_dir / "AllNodeAttribute_DrPr.csv"
+negative_path = cli_args.dataset_dir / "AllNegative_DrPr.csv"
 
 # 读取文件
-AllNode = pd.read_csv(all_node_path, names=[0, 1], skiprows=1)
+AllNode = pd.read_csv(all_node_path, header=None)
 Alledge = pd.read_csv(alledge_path, header=None)
-features = pd.read_csv(attr_path, header=None)
-features = features.iloc[:, 1:]
+features = read_node_features(attr_path, len(AllNode))
+AllNegative = pd.read_csv(negative_path, header=None)
 
-labels = pd.DataFrame(np.random.rand(len(AllNode), 1))
-labels[0:549] = 0
-labels[549:] = 1
-labels = labels[0]
+validate_dataset(cli_args.dataset_dir, AllNode, features, Alledge, AllNegative)
+drug_count = infer_drug_count(Alledge)
+labels = make_node_labels(len(AllNode), drug_count)
+print(
+    "Loaded dataset: nodes=%d, drugs=%d, targets=%d, features=%d, positives=%d, negatives=%d"
+    % (
+        len(AllNode),
+        drug_count,
+        len(AllNode) - drug_count,
+        features.shape[1],
+        len(Alledge),
+        len(AllNegative),
+    )
+)
+
+if cli_args.validate_only:
+    print("Dataset validation passed.")
+    raise SystemExit(0)
 
 adj, features, labels, idx_train, idx_val, idx_test = load_data(
     Alledge, features, labels
@@ -126,9 +210,15 @@ output, Emdebding = model(input_feature)  # .cpu()
 Emdebding_GCN = pd.DataFrame(Emdebding.detach().cpu().numpy())
 # Emdebding_GCN.to_csv('../data/Emdebding_GCN2_DrPr.csv', header=None,index=False)
 
-Positive = Alledge.copy()  # pd.read_csv('../data/DrPrNum_DrPr.csv',header=None)
-AllNegative = pd.read_csv(DATA_DIR / "AllNegative_DrPr.csv", header=None)
-Negative = AllNegative.sample(n=len(Positive), random_state=cli_args.negative_seed)
+sample_count = min(len(Alledge), len(AllNegative))
+Positive = Alledge.sample(n=sample_count, random_state=cli_args.seed).copy()
+Negative = AllNegative.sample(n=sample_count, random_state=cli_args.negative_seed)
+if sample_count < len(Alledge) or sample_count < len(AllNegative):
+    print(
+        "Balanced pair set uses %d positives and %d negatives "
+        "(available positives=%d, negatives=%d)."
+        % (sample_count, sample_count, len(Alledge), len(AllNegative))
+    )
 Positive[2] = Positive.apply(lambda x: 1 if x[0] < 0 else 1, axis=1)
 Negative[2] = Negative.apply(lambda x: 0 if x[0] < 0 else 0, axis=1)
 result = pd.concat([Positive, Negative]).reset_index(drop=True)
