@@ -28,10 +28,10 @@ DATA_DIR = ROOT_DIR / "data"
 
 
 class ModelArgs:
-    def __init__(self):
+    def __init__(self, k1=200):
         self.epochs = 200
         self.lr = 1e-1
-        self.k1 = 200
+        self.k1 = k1
         self.k2 = 10
         self.epsilon1 = 0.03
         self.epsilon2 = 0.05
@@ -128,6 +128,30 @@ def parse_args():
     )
     parser.add_argument("--folds", type=int, default=10, help="Number of CV folds.")
     parser.add_argument(
+        "--k1",
+        type=int,
+        default=200,
+        help="Feature smoothing depth. Default keeps the iGRLDTI setting.",
+    )
+    parser.add_argument(
+        "--gbdt-estimators",
+        type=int,
+        default=499,
+        help="Number of GBDT estimators. Lower this only for smoke tests.",
+    )
+    parser.add_argument(
+        "--gbdt-depth",
+        type=int,
+        default=7,
+        help="GBDT max depth. Lower this only for smoke tests.",
+    )
+    parser.add_argument(
+        "--max-pairs",
+        type=int,
+        default=None,
+        help="Optional balanced pair cap for smoke tests; not for final reporting.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
@@ -141,6 +165,14 @@ def parse_args():
     args = parser.parse_args()
     if args.folds < 2:
         parser.error("--folds must be at least 2.")
+    if args.k1 < 1:
+        parser.error("--k1 must be at least 1.")
+    if args.gbdt_estimators < 1:
+        parser.error("--gbdt-estimators must be at least 1.")
+    if args.gbdt_depth < 1:
+        parser.error("--gbdt-depth must be at least 1.")
+    if args.max_pairs is not None and args.max_pairs < 2:
+        parser.error("--max-pairs must be at least 2 when provided.")
     args.dataset_dir = args.dataset_dir.resolve()
     if args.output_dir is None:
         args.output_dir = (
@@ -166,8 +198,10 @@ def load_exported_dataset(dataset_dir):
     return all_node, features, labels, positives, negatives, drug_count
 
 
-def build_balanced_pairs(positives, negatives, seed, negative_seed):
+def build_balanced_pairs(positives, negatives, seed, negative_seed, max_pairs=None):
     sample_count = min(len(positives), len(negatives))
+    if max_pairs is not None:
+        sample_count = min(sample_count, max_pairs)
     positive_pairs = positives.sample(n=sample_count, random_state=seed).copy()
     negative_pairs = negatives.sample(n=sample_count, random_state=negative_seed).copy()
     if sample_count < len(positives) or sample_count < len(negatives):
@@ -176,16 +210,28 @@ def build_balanced_pairs(positives, negatives, seed, negative_seed):
             "(available positives=%d, negatives=%d)."
             % (sample_count, sample_count, len(positives), len(negatives))
         )
+    if max_pairs is not None:
+        print(
+            "Smoke pair cap is active: using at most %d positives and %d negatives."
+            % (max_pairs, max_pairs),
+            flush=True,
+        )
     positive_pairs[2] = 1
     negative_pairs[2] = 0
     return pd.concat([positive_pairs, negative_pairs]).reset_index(drop=True)
 
 
 def compute_embeddings(graph_edges, raw_features, labels, model_args, device, seed):
+    print(
+        "Building graph embedding: edges=%d, nodes=%d, k1=%d"
+        % (len(graph_edges), len(raw_features), model_args.k1),
+        flush=True,
+    )
     torch.manual_seed(seed)
     adj, features, labels, idx_train, idx_val, idx_test = load_data(
         graph_edges.iloc[:, :2], raw_features, labels
     )
+    print("Adjacency and feature tensors are ready.", flush=True)
 
     node_sum = adj.shape[0]
     edge_sum = adj.sum() / 2
@@ -198,6 +244,8 @@ def compute_embeddings(graph_edges, raw_features, labels, model_args, device, se
     feature_list = [features]
     for i in range(1, model_args.k1):
         feature_list.append(torch.spmm(adj_norm, feature_list[-1]))
+        if i % 20 == 0 or i == model_args.k1 - 1:
+            print("Smoothing propagation step %d/%d" % (i, model_args.k1 - 1), flush=True)
 
     norm_a_inf = torch.Tensor(norm_a_inf).view(-1, node_sum)
     norm_fea_inf = torch.mm(norm_a_inf, features)
@@ -210,6 +258,8 @@ def compute_embeddings(graph_edges, raw_features, labels, model_args, device, se
         mask = (dist < model_args.epsilon1).masked_fill_(mask_before, False)
         mask_before.masked_fill_(mask, True)
         hops.masked_fill_(mask, i)
+        if i % 20 == 0 or i == model_args.k1 - 1:
+            print("Hop selection step %d/%d" % (i + 1, model_args.k1), flush=True)
     mask_final = torch.Tensor([True] * (adj.shape[0])).bool()
     mask_final.masked_fill_(mask_before, False)
     hops.masked_fill_(mask_final, model_args.k1 - 1)
@@ -218,6 +268,7 @@ def compute_embeddings(graph_edges, raw_features, labels, model_args, device, se
     model = DNN(features.shape[1], model_args.hidden, 64, model_args.dropout).to(device)
     model.eval()
     output, embedding = model(input_feature)
+    print("Embedding matrix is ready: shape=%s" % (tuple(embedding.shape),), flush=True)
     return pd.DataFrame(embedding.detach().cpu().numpy())
 
 
@@ -231,14 +282,22 @@ def build_pair_features(embedding, pairs):
     )
 
 
-def evaluate_fold(fold, x_train, y_train, x_test, y_test, seed):
+def evaluate_fold(
+    fold, x_train, y_train, x_test, y_test, seed, gbdt_estimators, gbdt_depth
+):
+    print(
+        "Fold %d: fitting GBDT on train=%d, test=%d, estimators=%d, depth=%d"
+        % (fold, len(x_train), len(x_test), gbdt_estimators, gbdt_depth),
+        flush=True,
+    )
     model = GradientBoostingClassifier(
-        n_estimators=499,
-        max_depth=7,
+        n_estimators=gbdt_estimators,
+        max_depth=gbdt_depth,
         subsample=0.85,
         random_state=seed,
     )
     model.fit(np.array(x_train), np.array(y_train))
+    print("Fold %d: GBDT fit complete." % fold, flush=True)
     y_pred = model.predict(np.array(x_test))
     y_score = model.predict_proba(np.array(x_test))[:, 1]
 
@@ -255,7 +314,8 @@ def evaluate_fold(fold, x_train, y_train, x_test, y_test, seed):
     print(
         "Fold %d(AUC=%0.4f, AUPR=%0.4f, F1=%0.4f, Precision=%0.4f, "
         "Recall=%0.4f, Specificity=%0.4f, Accuracy=%0.4f)"
-        % (fold, roc_auc, aupr, f1, precision, recall, specificity, accuracy)
+        % (fold, roc_auc, aupr, f1, precision, recall, specificity, accuracy),
+        flush=True,
     )
     return {
         "fold": fold,
@@ -403,10 +463,15 @@ def main():
         return
 
     pair_table = build_balanced_pairs(
-        positives, negatives, cli_args.seed, cli_args.negative_seed
+        positives,
+        negatives,
+        cli_args.seed,
+        cli_args.negative_seed,
+        max_pairs=cli_args.max_pairs,
     )
-    model_args = ModelArgs()
+    model_args = ModelArgs(k1=cli_args.k1)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print("Torch device for DNN forward: %s" % device, flush=True)
     mean_fpr = np.linspace(0, 1, 1000)
     fold_results = []
 
@@ -444,7 +509,14 @@ def main():
         x_train = build_pair_features(embedding, train_pairs)
         x_test = build_pair_features(embedding, test_pairs)
         result = evaluate_fold(
-            fold, x_train, train_pairs[2], x_test, test_pairs[2], cli_args.seed
+            fold,
+            x_train,
+            train_pairs[2],
+            x_test,
+            test_pairs[2],
+            cli_args.seed,
+            cli_args.gbdt_estimators,
+            cli_args.gbdt_depth,
         )
         fold_results.append(result)
 
