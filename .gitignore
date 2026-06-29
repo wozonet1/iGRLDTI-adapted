@@ -1,2 +1,6 @@
 __pycache__/
 *.py[cod]
+results/igrldti_*fold_metrics.csv
+results/igrldti_*fold_metric_summary.csv
+!results/igrldti_10fold_metrics.csv
+!results/igrldti_10fold_metric_summary.csv

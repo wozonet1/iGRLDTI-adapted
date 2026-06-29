@@ -1,10 +1,11 @@
+import argparse
+import os
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 
 pd.set_option("display.max_rows", 10)  # 调整pandas行的显示限制
-
-import os
-from pathlib import Path
 
 from model import DNN
 from train import *
@@ -12,6 +13,35 @@ from utils import *
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT_DIR / "data"
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Run the official iGRLDTI protocol.")
+    parser.add_argument(
+        "--seed", type=int, default=0, help="Random seed for CV and GBDT."
+    )
+    parser.add_argument(
+        "--negative-seed",
+        type=int,
+        default=520,
+        help="Random seed for sampling negative DTI pairs.",
+    )
+    parser.add_argument("--folds", type=int, default=10, help="Number of CV folds.")
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=ROOT_DIR / "results",
+        help="Directory for reproduction metric CSV files.",
+    )
+    args = parser.parse_args()
+    if args.folds < 2:
+        parser.error("--folds must be at least 2.")
+    return args
+
+
+cli_args = parse_args()
+np.random.seed(cli_args.seed)
+torch.manual_seed(cli_args.seed)
 print("Project path:", ROOT_DIR)
 
 all_node_path = DATA_DIR / "Allnode_DrPr.csv"
@@ -96,11 +126,9 @@ output, Emdebding = model(input_feature)  # .cpu()
 Emdebding_GCN = pd.DataFrame(Emdebding.detach().cpu().numpy())
 # Emdebding_GCN.to_csv('../data/Emdebding_GCN2_DrPr.csv', header=None,index=False)
 
-Positive = Alledge  # pd.read_csv('../data/DrPrNum_DrPr.csv',header=None)
-AllNegative = pd.read_csv(
-    DATA_DIR / "AllNegative_DrPr.csv", header=None
-)
-Negative = AllNegative.sample(n=1923, random_state=520)
+Positive = Alledge.copy()  # pd.read_csv('../data/DrPrNum_DrPr.csv',header=None)
+AllNegative = pd.read_csv(DATA_DIR / "AllNegative_DrPr.csv", header=None)
+Negative = AllNegative.sample(n=len(Positive), random_state=cli_args.negative_seed)
 Positive[2] = Positive.apply(lambda x: 1 if x[0] < 0 else 1, axis=1)
 Negative[2] = Negative.apply(lambda x: 0 if x[0] < 0 else 0, axis=1)
 result = pd.concat([Positive, Negative]).reset_index(drop=True)
@@ -129,7 +157,7 @@ from sklearn.model_selection import StratifiedKFold
 NmedEdge = 499
 DmedEdge = 7
 SmedEdge = 0.85
-k_fold = 10
+k_fold = cli_args.folds
 print("%d fold CV" % k_fold)
 i = 0
 tprs = []
@@ -143,12 +171,15 @@ f1s = []
 mean_fpr = np.linspace(0, 1, 1000)
 fold_results = []
 
-skf = StratifiedKFold(n_splits=k_fold, random_state=0, shuffle=True)
+skf = StratifiedKFold(n_splits=k_fold, random_state=cli_args.seed, shuffle=True)
 for train_index, test_index in skf.split(X, Y):
     X_train, X_test = X.iloc[train_index], X.iloc[test_index]
     Y_train, Y_test = Y.iloc[train_index], Y.iloc[test_index]
     model = GradientBoostingClassifier(
-        n_estimators=NmedEdge, max_depth=DmedEdge, subsample=SmedEdge
+        n_estimators=NmedEdge,
+        max_depth=DmedEdge,
+        subsample=SmedEdge,
+        random_state=cli_args.seed,
     )
     model.fit(np.array(X_train), np.array(Y_train))
     y_pred = model.predict(np.array(X_test))
@@ -235,17 +266,18 @@ metric_summary = pd.DataFrame(
     }
 )
 
-print("\n10-fold metric summary:")
+print("\n%d-fold metric summary:" % k_fold)
 for _, row in metric_summary.iterrows():
     print("%s = %0.4f ± %0.4f" % (row["metric"], row["mean"], row["std"]))
 print("Mean ROC curve AUC=%0.4f" % mean_curve_auc)
 
-results_dir = ROOT_DIR / "results"
+results_dir = cli_args.output_dir
 os.makedirs(results_dir, exist_ok=True)
+result_prefix = "igrldti_%dfold" % k_fold
 pd.DataFrame(fold_results).to_csv(
-    results_dir / "igrldti_10fold_metrics.csv", index=False
+    results_dir / ("%s_metrics.csv" % result_prefix), index=False
 )
 metric_summary.to_csv(
-    results_dir / "igrldti_10fold_metric_summary.csv", index=False
+    results_dir / ("%s_metric_summary.csv" % result_prefix), index=False
 )
 print("Saved fold metrics to %s" % results_dir)
