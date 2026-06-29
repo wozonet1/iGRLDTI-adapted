@@ -16,7 +16,7 @@ class DNN(nn.Module):
     def forward(self, x):
         x = F.dropout(x, self.dropout, training=self.training)
         x = self.fcn1(x)
-        #x1=x
+        # x1=x
         x = F.dropout(x, self.dropout, training=self.training)
         x = self.fcn2(x)
         return F.log_softmax(x, dim=1), x
