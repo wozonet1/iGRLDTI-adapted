@@ -1,6 +1,8 @@
 import argparse
 import os
+from contextlib import contextmanager
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -17,6 +19,11 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import KFold, StratifiedKFold
 
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
+
 pd.set_option("display.max_rows", 10)  # 调整pandas行的显示限制
 
 from model import DNN
@@ -25,6 +32,25 @@ from utils import *
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = ROOT_DIR / "data"
+
+
+@contextmanager
+def timed_step(label, timings):
+    start = perf_counter()
+    print("[timer] START %s" % label, flush=True)
+    try:
+        yield
+    finally:
+        elapsed = perf_counter() - start
+        timings.append({"step": label, "seconds": elapsed})
+        print("[timer] END %s: %.2fs" % (label, elapsed), flush=True)
+
+
+def progress_range(start, stop, desc):
+    values = range(start, stop)
+    if tqdm is None:
+        return values
+    return tqdm(values, desc=desc, leave=False)
 
 
 class ModelArgs:
@@ -206,20 +232,22 @@ def select_torch_device(gpu_id):
     return torch.device("cuda:%d" % gpu_id)
 
 
-def load_exported_dataset(dataset_dir):
+def load_exported_dataset(dataset_dir, timings):
     all_node_path = dataset_dir / "Allnode_DrPr.csv"
     alledge_path = find_positive_edge_file(dataset_dir)
     attr_path = dataset_dir / "AllNodeAttribute_DrPr.csv"
     negative_path = dataset_dir / "AllNegative_DrPr.csv"
 
-    all_node = pd.read_csv(all_node_path, header=None)
-    positives = pd.read_csv(alledge_path, header=None)
-    features = read_node_features(attr_path, len(all_node))
-    negatives = pd.read_csv(negative_path, header=None)
+    with timed_step("load dataset csv files", timings):
+        all_node = pd.read_csv(all_node_path, header=None)
+        positives = pd.read_csv(alledge_path, header=None)
+        features = read_node_features(attr_path, len(all_node))
+        negatives = pd.read_csv(negative_path, header=None)
 
-    validate_dataset(dataset_dir, all_node, features, positives, negatives)
-    drug_count = infer_drug_count(positives)
-    labels = make_node_labels(len(all_node), drug_count)
+    with timed_step("validate dataset contract", timings):
+        validate_dataset(dataset_dir, all_node, features, positives, negatives)
+        drug_count = infer_drug_count(positives)
+        labels = make_node_labels(len(all_node), drug_count)
     return all_node, features, labels, positives, negatives, drug_count
 
 
@@ -246,53 +274,63 @@ def build_balanced_pairs(positives, negatives, seed, negative_seed, max_pairs=No
     return pd.concat([positive_pairs, negative_pairs]).reset_index(drop=True)
 
 
-def compute_embeddings(graph_edges, raw_features, labels, model_args, device, seed):
+def compute_embeddings(graph_edges, raw_features, labels, model_args, device, seed, timings):
     print(
         "Building graph embedding: edges=%d, nodes=%d, k1=%d"
         % (len(graph_edges), len(raw_features), model_args.k1),
         flush=True,
     )
     torch.manual_seed(seed)
-    adj, features, labels, idx_train, idx_val, idx_test = load_data(
-        graph_edges.iloc[:, :2], raw_features, labels
-    )
+    with timed_step("build adjacency and feature tensors", timings):
+        adj, features, labels, idx_train, idx_val, idx_test = load_data(
+            graph_edges.iloc[:, :2], raw_features, labels
+        )
     print("Adjacency and feature tensors are ready.", flush=True)
 
-    node_sum = adj.shape[0]
-    edge_sum = adj.sum() / 2
-    row_sum = adj.sum(1) + 1
-    norm_a_inf = row_sum / (2 * edge_sum + node_sum)
+    with timed_step("prepare smoothing matrices", timings):
+        node_sum = adj.shape[0]
+        edge_sum = adj.sum() / 2
+        row_sum = adj.sum(1) + 1
+        norm_a_inf = row_sum / (2 * edge_sum + node_sum)
 
-    adj_norm = sparse_mx_to_torch_sparse_tensor(aug_random_walk(adj))
+        adj_norm = sparse_mx_to_torch_sparse_tensor(aug_random_walk(adj))
 
-    features = F.normalize(features, p=1)
-    feature_list = [features]
-    for i in range(1, model_args.k1):
-        feature_list.append(torch.spmm(adj_norm, feature_list[-1]))
-        if i % 20 == 0 or i == model_args.k1 - 1:
-            print("Smoothing propagation step %d/%d" % (i, model_args.k1 - 1), flush=True)
+    with timed_step("smoothing propagation", timings):
+        features = F.normalize(features, p=1)
+        feature_list = [features]
+        for i in progress_range(1, model_args.k1, "smoothing"):
+            feature_list.append(torch.spmm(adj_norm, feature_list[-1]))
+            if i % 20 == 0 or i == model_args.k1 - 1:
+                print(
+                    "Smoothing propagation step %d/%d"
+                    % (i, model_args.k1 - 1),
+                    flush=True,
+                )
 
-    norm_a_inf = torch.Tensor(norm_a_inf).view(-1, node_sum)
-    norm_fea_inf = torch.mm(norm_a_inf, features)
+    with timed_step("compute convergence reference", timings):
+        norm_a_inf = torch.Tensor(norm_a_inf).view(-1, node_sum)
+        norm_fea_inf = torch.mm(norm_a_inf, features)
 
-    hops = torch.Tensor([0] * (adj.shape[0]))
-    mask_before = torch.Tensor([False] * (adj.shape[0])).bool()
+    with timed_step("hop selection", timings):
+        hops = torch.Tensor([0] * (adj.shape[0]))
+        mask_before = torch.Tensor([False] * (adj.shape[0])).bool()
 
-    for i in range(model_args.k1):
-        dist = (feature_list[i] - norm_fea_inf).norm(2, 1)
-        mask = (dist < model_args.epsilon1).masked_fill_(mask_before, False)
-        mask_before.masked_fill_(mask, True)
-        hops.masked_fill_(mask, i)
-        if i % 20 == 0 or i == model_args.k1 - 1:
-            print("Hop selection step %d/%d" % (i + 1, model_args.k1), flush=True)
-    mask_final = torch.Tensor([True] * (adj.shape[0])).bool()
-    mask_final.masked_fill_(mask_before, False)
-    hops.masked_fill_(mask_final, model_args.k1 - 1)
+        for i in progress_range(0, model_args.k1, "hop selection"):
+            dist = (feature_list[i] - norm_fea_inf).norm(2, 1)
+            mask = (dist < model_args.epsilon1).masked_fill_(mask_before, False)
+            mask_before.masked_fill_(mask, True)
+            hops.masked_fill_(mask, i)
+            if i % 20 == 0 or i == model_args.k1 - 1:
+                print("Hop selection step %d/%d" % (i + 1, model_args.k1), flush=True)
+        mask_final = torch.Tensor([True] * (adj.shape[0])).bool()
+        mask_final.masked_fill_(mask_before, False)
+        hops.masked_fill_(mask_final, model_args.k1 - 1)
 
-    input_feature = aver(hops, adj, feature_list).to(device)
-    model = DNN(features.shape[1], model_args.hidden, 64, model_args.dropout).to(device)
-    model.eval()
-    output, embedding = model(input_feature)
+    with timed_step("average smoothed features and DNN forward", timings):
+        input_feature = aver(hops, adj, feature_list).to(device)
+        model = DNN(features.shape[1], model_args.hidden, 64, model_args.dropout).to(device)
+        model.eval()
+        output, embedding = model(input_feature)
     print("Embedding matrix is ready: shape=%s" % (tuple(embedding.shape),), flush=True)
     return pd.DataFrame(embedding.detach().cpu().numpy())
 
@@ -308,7 +346,7 @@ def build_pair_features(embedding, pairs):
 
 
 def evaluate_fold(
-    fold, x_train, y_train, x_test, y_test, seed, gbdt_estimators, gbdt_depth
+    fold, x_train, y_train, x_test, y_test, seed, gbdt_estimators, gbdt_depth, timings
 ):
     print(
         "Fold %d: fitting GBDT on train=%d, test=%d, estimators=%d, depth=%d"
@@ -321,20 +359,23 @@ def evaluate_fold(
         subsample=0.85,
         random_state=seed,
     )
-    model.fit(np.array(x_train), np.array(y_train))
+    with timed_step("fold %d GBDT fit" % fold, timings):
+        model.fit(np.array(x_train), np.array(y_train))
     print("Fold %d: GBDT fit complete." % fold, flush=True)
-    y_pred = model.predict(np.array(x_test))
-    y_score = model.predict_proba(np.array(x_test))[:, 1]
+    with timed_step("fold %d GBDT predict" % fold, timings):
+        y_pred = model.predict(np.array(x_test))
+        y_score = model.predict_proba(np.array(x_test))[:, 1]
 
-    fpr, tpr, thresholds = roc_curve(y_test, y_score)
-    roc_auc = auc(fpr, tpr)
-    aupr = average_precision_score(y_test, y_score)
-    accuracy = accuracy_score(y_test, y_pred)
-    precision = precision_score(y_test, y_pred, zero_division=0)
-    recall = recall_score(y_test, y_pred, zero_division=0)
-    f1 = f1_score(y_test, y_pred, zero_division=0)
-    tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
-    specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
+    with timed_step("fold %d metric calculation" % fold, timings):
+        fpr, tpr, thresholds = roc_curve(y_test, y_score)
+        roc_auc = auc(fpr, tpr)
+        aupr = average_precision_score(y_test, y_score)
+        accuracy = accuracy_score(y_test, y_pred)
+        precision = precision_score(y_test, y_pred, zero_division=0)
+        recall = recall_score(y_test, y_pred, zero_division=0)
+        f1 = f1_score(y_test, y_pred, zero_division=0)
+        tn, fp, fn, tp = confusion_matrix(y_test, y_pred, labels=[0, 1]).ravel()
+        specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
 
     print(
         "Fold %d(AUC=%0.4f, AUPR=%0.4f, F1=%0.4f, Precision=%0.4f, "
@@ -459,6 +500,7 @@ def make_folds(pair_table, split, folds, seed):
 
 
 def main():
+    timings = []
     cli_args = parse_args()
     np.random.seed(cli_args.seed)
     torch.manual_seed(cli_args.seed)
@@ -468,8 +510,8 @@ def main():
     print("Split protocol:", cli_args.split)
     print("Graph scope:", cli_args.graph_scope)
 
-    all_node, raw_features, labels, positives, negatives, drug_count = load_exported_dataset(
-        cli_args.dataset_dir
+    all_node, raw_features, labels, positives, negatives, drug_count = (
+        load_exported_dataset(cli_args.dataset_dir, timings)
     )
     print(
         "Loaded dataset: nodes=%d, drugs=%d, targets=%d, features=%d, positives=%d, negatives=%d"
@@ -487,13 +529,14 @@ def main():
         print("Dataset validation passed.")
         return
 
-    pair_table = build_balanced_pairs(
-        positives,
-        negatives,
-        cli_args.seed,
-        cli_args.negative_seed,
-        max_pairs=cli_args.max_pairs,
-    )
+    with timed_step("build balanced pair table", timings):
+        pair_table = build_balanced_pairs(
+            positives,
+            negatives,
+            cli_args.seed,
+            cli_args.negative_seed,
+            max_pairs=cli_args.max_pairs,
+        )
     model_args = ModelArgs(k1=cli_args.k1)
     device = select_torch_device(cli_args.gpu_id)
     print("Torch device for DNN forward: %s" % device, flush=True)
@@ -504,7 +547,13 @@ def main():
     if cli_args.graph_scope == "full":
         print("Computing full-graph iGRLDTI embedding...")
         full_embedding = compute_embeddings(
-            positives, raw_features, labels, model_args, device, cli_args.seed
+            positives,
+            raw_features,
+            labels,
+            model_args,
+            device,
+            cli_args.seed,
+            timings,
         )
 
     print("%d fold CV" % cli_args.folds)
@@ -527,12 +576,14 @@ def main():
                 model_args,
                 device,
                 cli_args.seed,
+                timings,
             )
         else:
             embedding = full_embedding
 
-        x_train = build_pair_features(embedding, train_pairs)
-        x_test = build_pair_features(embedding, test_pairs)
+        with timed_step("fold %d build pair features" % fold, timings):
+            x_train = build_pair_features(embedding, train_pairs)
+            x_test = build_pair_features(embedding, test_pairs)
         result = evaluate_fold(
             fold,
             x_train,
@@ -542,10 +593,12 @@ def main():
             cli_args.seed,
             cli_args.gbdt_estimators,
             cli_args.gbdt_depth,
+            timings,
         )
         fold_results.append(result)
 
-    metric_summary, mean_curve_auc = summarize_metrics(fold_results, mean_fpr)
+    with timed_step("summarize cross-fold metrics", timings):
+        metric_summary, mean_curve_auc = summarize_metrics(fold_results, mean_fpr)
 
     print("\n%d-fold metric summary:" % cli_args.folds)
     for _, row in metric_summary.iterrows():
@@ -564,6 +617,9 @@ def main():
     )
     metric_summary.to_csv(
         results_dir / ("%s_metric_summary.csv" % result_prefix), index=False
+    )
+    pd.DataFrame(timings).to_csv(
+        results_dir / ("%s_timings.csv" % result_prefix), index=False
     )
     print("Saved fold metrics to %s" % results_dir)
 
