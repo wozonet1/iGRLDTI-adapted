@@ -104,9 +104,12 @@ def parse_args():
     )
     parser.add_argument(
         "--split",
-        choices=["official", "cv1", "cv2"],
+        choices=["official", "cv1", "cv2", "cv3"],
         default="official",
-        help="Evaluation split protocol. cv1 is random pair-level CV; cv2 is cold-drug CV.",
+        help=(
+            "Evaluation split protocol. cv1 is random pair-level CV; "
+            "cv2 is cold-drug CV; cv3 is cold-target CV."
+        ),
     )
     parser.add_argument(
         "--graph-scope",
@@ -328,30 +331,33 @@ def make_pair_level_folds(pair_table, labels, folds, seed):
         yield fold, train_index, test_index
 
 
-def make_cold_drug_folds(pair_table, folds, seed):
-    drug_ids = np.array(sorted(pair_table[0].unique()))
-    if len(drug_ids) < folds:
+def make_cold_entity_folds(pair_table, entity_col, entity_name, folds, seed):
+    entity_ids = np.array(sorted(pair_table[entity_col].unique()))
+    if len(entity_ids) < folds:
         raise ValueError(
-            "Cannot build %d cold-drug folds from only %d unique drugs."
-            % (folds, len(drug_ids))
+            "Cannot build %d cold-%s folds from only %d unique %ss."
+            % (folds, entity_name, len(entity_ids), entity_name)
         )
     kf = KFold(n_splits=folds, random_state=seed, shuffle=True)
     all_index = np.arange(len(pair_table))
-    for fold, (_, test_drug_index) in enumerate(kf.split(drug_ids)):
-        test_drugs = set(drug_ids[test_drug_index])
-        test_mask = pair_table[0].isin(test_drugs).to_numpy()
+    for fold, (_, test_entity_index) in enumerate(kf.split(entity_ids)):
+        test_entities = set(entity_ids[test_entity_index])
+        test_mask = pair_table[entity_col].isin(test_entities).to_numpy()
         test_index = all_index[test_mask]
         train_index = all_index[~test_mask]
         train_labels = set(pair_table.iloc[train_index][2].unique())
         test_labels = set(pair_table.iloc[test_index][2].unique())
         if train_labels != {0, 1} or test_labels != {0, 1}:
             raise ValueError(
-                "CV2 fold %d is not binary in train/test labels: train=%s, test=%s"
-                % (fold, sorted(train_labels), sorted(test_labels))
+                "Cold-%s fold %d is not binary in train/test labels: train=%s, test=%s"
+                % (entity_name, fold, sorted(train_labels), sorted(test_labels))
             )
-        train_drugs = set(pair_table.iloc[train_index][0].unique())
-        if train_drugs.intersection(test_drugs):
-            raise AssertionError("CV2 fold %d leaked test drugs into train." % fold)
+        train_entities = set(pair_table.iloc[train_index][entity_col].unique())
+        if train_entities.intersection(test_entities):
+            raise AssertionError(
+                "Cold-%s fold %d leaked test %ss into train."
+                % (entity_name, fold, entity_name)
+            )
         yield fold, train_index, test_index
 
 
@@ -360,7 +366,9 @@ def make_folds(pair_table, split, folds, seed):
     if split in {"official", "cv1"}:
         yield from make_pair_level_folds(pair_table, labels, folds, seed)
     elif split == "cv2":
-        yield from make_cold_drug_folds(pair_table, folds, seed)
+        yield from make_cold_entity_folds(pair_table, 0, "drug", folds, seed)
+    elif split == "cv3":
+        yield from make_cold_entity_folds(pair_table, 1, "target", folds, seed)
     else:
         raise ValueError("Unsupported split protocol: %s" % split)
 
