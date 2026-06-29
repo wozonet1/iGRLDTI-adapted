@@ -152,6 +152,12 @@ def parse_args():
         help="Optional balanced pair cap for smoke tests; not for final reporting.",
     )
     parser.add_argument(
+        "--gpu-id",
+        type=int,
+        default=None,
+        help="CUDA device id for the torch DNN forward. Omit to use cuda:0 when available.",
+    )
+    parser.add_argument(
         "--output-dir",
         type=Path,
         default=None,
@@ -173,12 +179,31 @@ def parse_args():
         parser.error("--gbdt-depth must be at least 1.")
     if args.max_pairs is not None and args.max_pairs < 2:
         parser.error("--max-pairs must be at least 2 when provided.")
+    if args.gpu_id is not None and args.gpu_id < 0:
+        parser.error("--gpu-id must be non-negative when provided.")
     args.dataset_dir = args.dataset_dir.resolve()
     if args.output_dir is None:
         args.output_dir = (
             ROOT_DIR / "results" / args.dataset_dir.name / args.split / args.graph_scope
         )
     return args
+
+
+def select_torch_device(gpu_id):
+    if not torch.cuda.is_available():
+        if gpu_id is not None:
+            raise RuntimeError("--gpu-id was provided, but CUDA is not available.")
+        return torch.device("cpu")
+    device_count = torch.cuda.device_count()
+    if gpu_id is None:
+        gpu_id = 0
+    if gpu_id >= device_count:
+        raise ValueError(
+            "--gpu-id %d is out of range; visible CUDA device count is %d."
+            % (gpu_id, device_count)
+        )
+    torch.cuda.set_device(gpu_id)
+    return torch.device("cuda:%d" % gpu_id)
 
 
 def load_exported_dataset(dataset_dir):
@@ -470,7 +495,7 @@ def main():
         max_pairs=cli_args.max_pairs,
     )
     model_args = ModelArgs(k1=cli_args.k1)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = select_torch_device(cli_args.gpu_id)
     print("Torch device for DNN forward: %s" % device, flush=True)
     mean_fpr = np.linspace(0, 1, 1000)
     fold_results = []
